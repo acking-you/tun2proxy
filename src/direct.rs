@@ -228,6 +228,14 @@ pub fn detect(manual: Option<&str>, tun_name: Option<&str>) -> crate::Result<Bin
             {
                 return BindInterface::from_netdev(iface);
             }
+            #[cfg(target_os = "macos")]
+            if let Some(primary_name) = crate::macos_network_config::physical_primary_interface(tun_name)
+                && let Some(iface) = netdev::get_interfaces()
+                    .into_iter()
+                    .find(|iface| iface.name == primary_name && !is_unusable_egress(iface, tun_name))
+            {
+                return BindInterface::from_netdev(iface);
+            }
             // `netdev` picks the default interface by asking the OS which source
             // address it would use for an arbitrary address, not by reading the
             // routing table. While TUN capture routes are installed that probe

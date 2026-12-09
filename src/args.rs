@@ -109,6 +109,12 @@ pub struct Args {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direct_dns_fallback: Option<IpAddr>,
 
+    /// Live-updatable ordered upstream DNS resolvers reached through the proxy
+    /// for the TUN DNS portal; defaults to `dns_addr` when unset.
+    #[arg(skip)]
+    #[serde(skip)]
+    pub proxied_dns: Option<crate::TunDnsResolver>,
+
     /// IP address pool to be used by virtual DNS in CIDR notation.
     #[arg(long, value_name = "CIDR", default_value = "198.18.0.0/15")]
     pub virtual_dns_pool: IpCidr,
@@ -271,6 +277,7 @@ impl Default for Args {
             dns: ArgDns::default(),
             dns_addr: "8.8.8.8".parse().unwrap(),
             direct_dns_fallback: None,
+            proxied_dns: None,
             bypass: vec![],
             bypass_process: vec![],
             bind_interface: None,

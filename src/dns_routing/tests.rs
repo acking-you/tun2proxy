@@ -320,3 +320,134 @@ async fn tcp_and_fake_ip_queries_keep_game_answers_physical_and_other_routes_unc
     .await
     .unwrap();
 }
+
+async fn accept_socks5_target(listener: &TcpListener) -> (tokio::net::TcpStream, IpAddr) {
+    let (mut stream, _) = listener.accept().await.unwrap();
+    assert_eq!(stream.read_u8().await.unwrap(), 5);
+    let methods = stream.read_u8().await.unwrap();
+    stream.read_exact(&mut vec![0; usize::from(methods)]).await.unwrap();
+    stream.write_all(&[5, 0]).await.unwrap();
+
+    let mut head = [0_u8; 4];
+    stream.read_exact(&mut head).await.unwrap();
+    assert_eq!(head, [5, 1, 0, 1]);
+    let mut ip = [0_u8; 4];
+    stream.read_exact(&mut ip).await.unwrap();
+    let mut port = [0_u8; 2];
+    stream.read_exact(&mut port).await.unwrap();
+    assert_eq!(u16::from_be_bytes(port), 53);
+    stream.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 53]).await.unwrap();
+    (stream, IpAddr::from(ip))
+}
+
+#[tokio::test]
+async fn sequential_fallback_moves_to_next_resolver_on_eof_or_servfail() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let manager: Arc<dyn ProxyHandlerManager> = Arc::new(crate::socks::SocksProxyManager::new(
+            proxy_listener.local_addr().unwrap(),
+            socks5_impl::protocol::Version::V5,
+            None,
+        ));
+        let resolvers = TunDnsResolver::new([
+            "223.5.5.5".parse().unwrap(),
+            "119.29.29.29".parse().unwrap(),
+            "1.1.1.1".parse().unwrap(),
+        ])
+        .unwrap();
+
+        let (tx, input) = mpsc::unbounded_channel();
+        let (output, mut rx) = mpsc::unbounded_channel();
+        let relay = tokio::spawn(crate::handle_dns_over_tcp_session(
+            Packets { input, output },
+            UpstreamTarget::Dynamic {
+                mgr: manager,
+                base_info: SessionInfo::new("10.0.0.33:52000".parse().unwrap(), "10.0.0.1:53".parse().unwrap(), IpProtocol::Udp),
+                resolvers: resolvers.subscribe(),
+            },
+            None,
+            false,
+            NoDnsOverride,
+        ));
+
+        tx.send(request("google.com.")).unwrap();
+
+        // Candidate #1 (223.5.5.5) closes immediately after receiving the query.
+        let (mut first, first_ip) = accept_socks5_target(&proxy_listener).await;
+        assert_eq!(first_ip, "223.5.5.5".parse::<IpAddr>().unwrap());
+        let _ = frame(&mut first).await;
+        drop(first);
+
+        // Candidate #2 (119.29.29.29) returns SERVFAIL.
+        let (mut second, second_ip) = accept_socks5_target(&proxy_listener).await;
+        assert_eq!(second_ip, "119.29.29.29".parse::<IpAddr>().unwrap());
+        let second_q = frame(&mut second).await;
+        let mut servfail = Message::from_vec(&second_q).unwrap();
+        servfail.metadata.message_type = hickory_proto::op::MessageType::Response;
+        servfail.metadata.response_code = ResponseCode::ServFail;
+        send_frame(&mut second, &servfail.to_vec().unwrap()).await;
+
+        // Candidate #3 (1.1.1.1) succeeds and becomes the active stream.
+        let (mut third, third_ip) = accept_socks5_target(&proxy_listener).await;
+        assert_eq!(third_ip, "1.1.1.1".parse::<IpAddr>().unwrap());
+        let third_q = frame(&mut third).await;
+        send_frame(&mut third, &reply(&third_q, false)).await;
+
+        assert_reply(&rx.recv().await.unwrap(), "google.com.", false);
+        drop(tx);
+        drop(third);
+        relay.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn live_resolver_update_rotates_active_portal_session_on_next_query() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let manager: Arc<dyn ProxyHandlerManager> = Arc::new(crate::socks::SocksProxyManager::new(
+            proxy_listener.local_addr().unwrap(),
+            socks5_impl::protocol::Version::V5,
+            None,
+        ));
+        let resolvers = TunDnsResolver::single("223.5.5.5".parse().unwrap());
+
+        let (tx, input) = mpsc::unbounded_channel();
+        let (output, mut rx) = mpsc::unbounded_channel();
+        let relay = tokio::spawn(crate::handle_dns_over_tcp_session(
+            Packets { input, output },
+            UpstreamTarget::Dynamic {
+                mgr: manager,
+                base_info: SessionInfo::new("10.0.0.33:52001".parse().unwrap(), "10.0.0.1:53".parse().unwrap(), IpProtocol::Udp),
+                resolvers: resolvers.subscribe(),
+            },
+            None,
+            false,
+            NoDnsOverride,
+        ));
+
+        tx.send(request("google.com.")).unwrap();
+        let (mut first_stream, first_ip) = accept_socks5_target(&proxy_listener).await;
+        assert_eq!(first_ip, "223.5.5.5".parse::<IpAddr>().unwrap());
+        let q1 = frame(&mut first_stream).await;
+        send_frame(&mut first_stream, &reply(&q1, false)).await;
+        assert_reply(&rx.recv().await.unwrap(), "google.com.", false);
+
+        // Live-switch to Cloudflare 1.1.1.1 without closing the UDP portal session.
+        resolvers.set_servers(["1.1.1.1".parse().unwrap()]).unwrap();
+        tx.send(request("cloudflare.com.")).unwrap();
+
+        let (mut second_stream, second_ip) = accept_socks5_target(&proxy_listener).await;
+        assert_eq!(second_ip, "1.1.1.1".parse::<IpAddr>().unwrap());
+        let q2 = frame(&mut second_stream).await;
+        send_frame(&mut second_stream, &reply(&q2, true)).await;
+        assert_reply(&rx.recv().await.unwrap(), "cloudflare.com.", true);
+
+        drop(tx);
+        drop(second_stream);
+        relay.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}

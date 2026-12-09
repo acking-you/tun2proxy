@@ -2315,6 +2315,7 @@ dependencies = [
  "shlex 2.0.1",
  "socket2",
  "socks5-impl",
+ "system-configuration",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
