@@ -47,6 +47,7 @@ pub use {
     virtual_dns::VirtualDnsState,
 };
 
+pub use dns_routing::TunDnsResolver;
 #[cfg(target_os = "macos")]
 pub use general_api::validate_macos_capture_routes;
 pub use general_api::{
@@ -80,6 +81,8 @@ mod error;
 mod general_api;
 mod http;
 pub mod icmp;
+#[cfg(target_os = "macos")]
+mod macos_network_config;
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 mod network_config;
 mod no_proxy;
@@ -499,7 +502,7 @@ async fn resolve_virtual_domain(virtual_dns: Option<&Arc<Mutex<VirtualDns>>>, de
 async fn restore_direct_udp_destination(
     info: &mut SessionInfo,
     domain: Option<&str>,
-    dns_addr: IpAddr,
+    dns_servers: &[IpAddr],
     mgr: &Arc<dyn ProxyHandlerManager>,
     socket_queue: &Option<Arc<SocketQueue>>,
     bind: Option<&DirectBind>,
@@ -509,10 +512,23 @@ async fn restore_direct_udp_destination(
     };
 
     let virtual_destination = info.dst;
-    let destination = resolve_domain_over_proxy(domain, info.dst.port(), dns_addr, info.dst.is_ipv6(), mgr, socket_queue, bind).await?;
-    info.dst = destination;
-    log::debug!("restored direct UDP destination `{domain}` from virtual address {virtual_destination} to {destination} via proxied DNS");
-    Ok(())
+    let mut last_error = None;
+    for &dns_addr in dns_servers {
+        match resolve_domain_over_proxy(domain, info.dst.port(), dns_addr, info.dst.is_ipv6(), mgr, socket_queue, bind).await {
+            Ok(destination) => {
+                info.dst = destination;
+                log::debug!(
+                    "restored direct UDP destination `{domain}` from virtual address {virtual_destination} to {destination} via proxied DNS {dns_addr}"
+                );
+                return Ok(());
+            }
+            Err(error) => {
+                log::debug!("proxied UDP destination lookup via {dns_addr} failed ({error}); trying next fallback if available");
+                last_error = Some(error);
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| std::io::Error::other("no proxied DNS resolver configured")))
 }
 
 async fn resolve_domain_over_proxy(
@@ -731,7 +747,8 @@ where
 
     let key = args.proxy.credentials.clone();
     let dns_addr = args.dns_addr;
-    let direct_dns_fallback = args.direct_dns_fallback.unwrap_or(dns_addr);
+    let proxied_dns = args.proxied_dns.clone().unwrap_or_else(|| TunDnsResolver::single(dns_addr));
+    let direct_dns_fallback = args.direct_dns_fallback.unwrap_or_else(|| proxied_dns.primary());
     let ipv6_enabled = args.ipv6_enabled;
     let udp_strategy = args.udp_strategy;
     let virtual_dns_portals = Arc::new(args.virtual_dns_portals.clone());
@@ -789,9 +806,10 @@ where
         NetworkEnvironment::Physical(egress) => egress,
         NetworkEnvironment::Provider => None,
     };
-    // Windows can replace interface indices and DHCP DNS settings on reconnect.
-    // Refresh off the forwarding executor; existing streams retain their bind.
-    #[cfg(target_os = "windows")]
+    // Desktop networks can replace interface indices, local IP addresses, and
+    // DHCP DNS settings on Wi-Fi roam or Ethernet switch. Refresh off the
+    // forwarding executor; existing streams retain their bind.
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     let egress_updates = direct_bind.as_ref().map(|initial| {
         let (updates, current) = tokio::sync::watch::channel(Arc::clone(initial));
         let manual = args.bind_interface.clone();
@@ -987,11 +1005,10 @@ where
                 let dns = args.dns;
                 let tcp_setup_timeout = Duration::from_secs(args.tcp_timeout);
                 let virtual_dns_portals = virtual_dns_portals.clone();
+                let proxied_dns = proxied_dns.clone();
                 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
                 let process_matcher = process_matcher.clone();
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
-                let direct_bind = direct_bind.clone();
-                #[cfg(target_os = "windows")]
+                #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
                 let direct_bind = egress_updates.as_ref().map(|updates| Arc::clone(&updates.borrow()));
                 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
                 let dns_override = dns_routing::ProcessDns {
@@ -1052,12 +1069,10 @@ where
                     }
 
                     // Windows and platform VPNs advertise a private DNS portal.
-                    // TCP fallback must use the same upstream resolver as UDP
-                    // DNS; connecting the portal through SOCKS would loop/fail.
+                    // TCP fallback must use the same upstream resolver policy as
+                    // UDP DNS; connecting the portal through SOCKS would loop/fail.
                     let mut info = info;
-                    if !bypass && dns == ArgDns::OverTcp && info.dst.port() == DNS_PORT && is_private_ip(info.dst.ip()) {
-                        info.dst.set_ip(dns_addr);
-                    }
+                    let portal_dns_tcp = !bypass && dns == ArgDns::OverTcp && info.dst.port() == DNS_PORT && is_private_ip(info.dst.ip());
 
                     if !bypass && dns == ArgDns::Virtual && info.dst.port() == DNS_PORT {
                         let relay = async {
@@ -1079,13 +1094,25 @@ where
                         return;
                     }
 
-                    // Ordinary DNS TCP keeps its existing streaming/pipelining
-                    // path. Only a shared Windows resolver needs per-question
-                    // routing through the caller-attribution service.
-                    if !bypass && dns == ArgDns::OverTcp && info.dst.port() == DNS_PORT && dns_override.active() {
+                    // Ordinary DNS TCP to a single resolver keeps its streaming
+                    // path. Shared Windows resolvers and multi-resolver portal
+                    // fallbacks route per question through `dns_routing::tcp`.
+                    if !bypass
+                        && dns == ArgDns::OverTcp
+                        && info.dst.port() == DNS_PORT
+                        && (dns_override.active() || (portal_dns_tcp && proxied_dns.servers().len() > 1))
+                    {
                         let relay = async {
-                            let handler = mgr.new_proxy_handler(info, None, false).await?;
-                            dns_routing::tcp(&mut tcp, handler, socket_queue, ipv6_enabled, dns_override).await
+                            let target = if portal_dns_tcp {
+                                dns_routing::UpstreamTarget::Dynamic {
+                                    mgr: mgr.clone(),
+                                    base_info: info,
+                                    resolvers: proxied_dns.subscribe(),
+                                }
+                            } else {
+                                dns_routing::UpstreamTarget::Fixed(mgr.new_proxy_handler(info, None, false).await?)
+                            };
+                            dns_routing::tcp(&mut tcp, target, socket_queue, ipv6_enabled, dns_override).await
                         };
                         #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
                         let result = run_until_process_policy_change(relay, policy).await;
@@ -1099,6 +1126,10 @@ where
                             log::warn!("{info} routed DNS TCP failed: {error}");
                         }
                         return;
+                    }
+
+                    if portal_dns_tcp {
+                        info.dst.set_ip(proxied_dns.primary());
                     }
 
                     if !bypass && is_virtual_dns_tls_probe(dns, &virtual_dns_portals, info.dst) {
@@ -1183,11 +1214,10 @@ where
                 let dns = args.dns;
                 let udp_strategy = args.udp_strategy;
                 let udp_router = args.udp_router.clone();
+                let proxied_dns = proxied_dns.clone();
                 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
                 let process_matcher = process_matcher.clone();
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
-                let direct_bind = direct_bind.clone();
-                #[cfg(target_os = "windows")]
+                #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
                 let direct_bind = egress_updates.as_ref().map(|updates| Arc::clone(&updates.borrow()));
                 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
                 let dns_override = dns_routing::ProcessDns {
@@ -1280,13 +1310,22 @@ where
                         }
 
                         if info.dst.port() == DNS_PORT {
-                            if is_private_ip(info.dst.ip()) {
-                                info.dst.set_ip(dns_addr);
-                            }
+                            let private_portal = is_private_ip(info.dst.ip());
                             if dns == ArgDns::OverTcp {
-                                info.protocol = IpProtocol::Tcp;
-                                let proxy_handler = mgr.new_proxy_handler(info, None, false).await?;
-                                return handle_dns_over_tcp_session(udp, proxy_handler, socket_queue, ipv6_enabled, dns_override).await;
+                                let target = if private_portal {
+                                    dns_routing::UpstreamTarget::Dynamic {
+                                        mgr,
+                                        base_info: info,
+                                        resolvers: proxied_dns.subscribe(),
+                                    }
+                                } else {
+                                    info.protocol = IpProtocol::Tcp;
+                                    dns_routing::UpstreamTarget::Fixed(mgr.new_proxy_handler(info, None, false).await?)
+                                };
+                                return handle_dns_over_tcp_session(udp, target, socket_queue, ipv6_enabled, dns_override).await;
+                            }
+                            if private_portal {
+                                info.dst.set_ip(proxied_dns.primary());
                             }
                             if dns == ArgDns::Virtual {
                                 let virtual_dns = virtual_dns.ok_or("virtual DNS manager is unavailable")?;
@@ -1339,12 +1378,14 @@ where
                             } else {
                                 None
                             };
-                            let resolver = if proxy_type == ProxyType::None {
-                                direct_dns_fallback
+                            let fallback_slice = [direct_dns_fallback];
+                            let proxied_servers = proxied_dns.servers();
+                            let resolvers: &[IpAddr] = if proxy_type == ProxyType::None {
+                                &fallback_slice
                             } else {
-                                dns_addr
+                                &proxied_servers
                             };
-                            restore_direct_udp_destination(&mut info, domain_name.as_deref(), resolver, &mgr, &socket_queue, dns_bind)
+                            restore_direct_udp_destination(&mut info, domain_name.as_deref(), resolvers, &mgr, &socket_queue, dns_bind)
                                 .await?;
                             let proxy_handler = no_proxy_mgr.new_proxy_handler(info, None, true).await?;
                             return handle_udp_associate_session(
@@ -2023,13 +2064,17 @@ async fn handle_udp_associate_session(
 
 async fn handle_dns_over_tcp_session(
     mut udp_stack: impl AsyncRead + AsyncWrite + Unpin,
-    proxy_handler: Arc<Mutex<dyn ProxyHandler>>,
+    target: impl Into<dns_routing::UpstreamTarget>,
     socket_queue: Option<Arc<SocketQueue>>,
     ipv6_enabled: bool,
     dns_override: impl DnsOverride,
 ) -> crate::Result<()> {
-    let session_info = proxy_handler.lock().await.get_session_info();
-    let server = dns_routing::Upstream::new(proxy_handler, socket_queue);
+    let target = target.into();
+    let session_info = match &target {
+        dns_routing::UpstreamTarget::Fixed(handler) => handler.lock().await.get_session_info(),
+        other => other.session_info().expect("dynamic target has session info"),
+    };
+    let server = dns_routing::Upstream::new(target, socket_queue);
     let (requests, pending_requests) = tokio::sync::mpsc::channel(MAX_OUTSTANDING_DNS_QUERIES);
     let (responses, mut pending_responses) = tokio::sync::mpsc::channel(MAX_OUTSTANDING_DNS_QUERIES);
     let upstream = server.forward(pending_requests, responses);
