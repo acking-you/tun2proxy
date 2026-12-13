@@ -114,6 +114,46 @@ jobs:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/checkout-ipstack
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: nightly-2026-10-26
       - name: Check semver
-        if: ${{ !cancelled() }}
+        if: runner.os != 'Linux'
         uses: obi1kenobi/cargo-semver-checks-action@v2
+      - name: Install API checker on Linux
+        if: runner.os == 'Linux'
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-semver-checks@0.52.0
+      - name: Compare locked Linux APIs
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          # Compare the published API without mixing netlink release candidates
+          # from a new resolution. Build each tree against its own lockfile.
+          generate_api() {
+            cargo rustdoc --locked --all-features --lib --manifest-path "$1/Cargo.toml" \
+              --target-dir "$1/target" -- -Z unstable-options --document-private-items \
+              --document-hidden-items --output-format=json
+          }
+          compare_api() {
+            generate_api "$1"
+            cargo semver-checks check-release --baseline-rustdoc "$1/target/doc/tun2proxy.json" \
+              --current-rustdoc "$GITHUB_WORKSPACE/target/doc/tun2proxy.json"
+          }
+          generate_api "$GITHUB_WORKSPACE"
+          cargo info tun2proxy@0.8.8 --registry crates-io
+          published="$RUNNER_TEMP/tun2proxy-0.8.8"
+          cp -R "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/tun2proxy-0.8.8 "$published"
+          compare_api "$published"
+
+          # A semver-major bump from upstream permits breaks. Also protect
+          # the existing fork API, using the same sibling ipstack on both sides.
+          if [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ && ! "$BASE_SHA" =~ ^0+$ ]]; then
+            git fetch --no-tags --depth=1 origin "$BASE_SHA"
+            previous=$(mktemp -d "$GITHUB_WORKSPACE/../baseline.XXXXXX")
+            git archive "$BASE_SHA" | tar -xf - -C "$previous"
+            compare_api "$previous"
+          fi
