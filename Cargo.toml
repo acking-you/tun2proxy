@@ -86,7 +86,9 @@ tokio = { version = "1.54.1", default-features = false, features = [
     "sync",
 ] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
-tproxy-config = { version = "^7.0.9", default-features = false }
+# Keep fresh downstream and rustdoc resolutions on the tested netlink 0.x
+# stack. 7.0.13 pulls incompatible 1.0 release candidates on Linux.
+tproxy-config = { version = "=7.0.9", default-features = false }
 tun = { version = "0.8.14", features = ["async"] }
 unicase = "2.10.0"
 

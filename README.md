@@ -254,7 +254,12 @@ Notes:
 - The match is on the executable **file name** and is case-insensitive; a trailing `.exe` is ignored, so
   `--bypass-process curl` matches both `curl` and `curl.exe`. The flag is repeatable. On Windows, a selected
   launcher/application root also covers its live descendant processes. Process names and parent relationships come
-  from the system ToolHelp snapshot, so protected game and anti-cheat processes do not depend on `OpenProcess` access.
+  from the system ToolHelp snapshot. Inheritance stops at Explorer, shells and system hosts, and at a parent that
+  started after the child. Protected games can still be identified by name if process times are unavailable.
+- In the default non-fatal mode, ordinary UDP can occupy at most seven eighths of the session budget (rounded up). DNS and TCP can use the
+  reserve. The overall limit stays unchanged and active relays run to completion.
+- Windows embedders can use the optional `WindowsRouteBypass::with_physical_egress` channel to bind their own sockets to the physical
+  IPv4 and IPv6 interface indices selected before route setup. Interface changes are published to the same channel.
 - A bypassed session is relayed directly **and** its outbound socket is pinned to the physical network interface
   (`SO_BINDTODEVICE` on Linux, `IP_UNICAST_IF`/`IPV6_UNICAST_IF` on Windows). This is required: otherwise the relay
   would be re-captured by the TUN and the loop would merely move one hop. The interface is auto-detected from the

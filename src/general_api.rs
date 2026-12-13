@@ -389,6 +389,10 @@ async fn general_run_async_with_process_bypass_setup(
         wait_for_physical_default_route(args.tun.as_deref()).await;
         let iface = crate::direct::detect(args.bind_interface.as_deref(), args.tun.as_deref()).map_err(std::io::Error::from)?;
         log::info!("Physical egress selected before route setup: {iface}, DNS {:?}", iface.dns_servers);
+        #[cfg(windows)]
+        if let Some(controller) = &args.upstream_bypass {
+            controller.publish_egress(&iface);
+        }
         // Keep the caller's automatic/manual selection policy separate from
         // this snapshot: later Windows refreshes must be free to change egress.
         Some(std::sync::Arc::new(iface))

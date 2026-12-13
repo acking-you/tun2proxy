@@ -19,6 +19,8 @@ use std::{collections::HashMap, net::SocketAddr, sync::Mutex, time::Instant};
 #[cfg_attr(target_os = "windows", path = "windows.rs")]
 mod imp;
 
+#[cfg(any(windows, test))]
+mod windows_tree;
 #[cfg(windows)]
 mod windows_udp;
 #[cfg(windows)]

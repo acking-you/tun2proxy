@@ -1,21 +1,19 @@
 //! Windows source-process identity resolution.
 
-use std::collections::{HashMap, HashSet};
+use super::windows_tree::{SnapshotProcess, application_names};
+use std::{
+    collections::HashMap,
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+};
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
+    Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE},
     System::{
         Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS},
-        Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
+        Threading::{GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
     },
 };
 
-#[derive(Debug)]
-struct SnapshotProcess {
-    name: String,
-    parent_pid: u32,
-}
-
-/// Resolve the executable names of a PID and its live ancestor chain.
+/// Resolve the executable names of a PID and its live application ancestors.
 ///
 /// `PROCESSENTRY32W::szExeFile` comes from the system-wide ToolHelp snapshot and
 /// does not require opening the target process. This matters for games guarded
@@ -29,19 +27,7 @@ pub(super) fn process_names(pid: u32) -> Vec<String> {
         return Vec::new();
     }
 
-    let processes = toolhelp_processes();
-    let mut names = Vec::new();
-    let mut seen = HashSet::new();
-    let mut current = pid;
-    while current != 0 && seen.insert(current) {
-        let Some(process) = processes.get(&current) else {
-            break;
-        };
-        if !process.name.is_empty() {
-            names.push(process.name.clone());
-        }
-        current = process.parent_pid;
-    }
+    let mut names = application_names(toolhelp_processes(), pid, creation_time);
 
     // A process can start or exit while ToolHelp is taking its snapshot. Keep
     // the path query as a narrow fallback for that race and older environments
@@ -97,32 +83,42 @@ fn toolhelp_processes() -> HashMap<u32, SnapshotProcess> {
     processes
 }
 
+fn open_process(pid: u32) -> Option<OwnedHandle> {
+    // SAFETY: OpenProcess returns null on failure and otherwise transfers one
+    // process handle, closed exactly once by OwnedHandle.
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: the non-null handle above is newly owned.
+    Some(unsafe { OwnedHandle::from_raw_handle(raw) })
+}
+
+fn creation_time(pid: u32) -> Option<u64> {
+    let handle = open_process(pid)?;
+    let mut start = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: the handle remains live and the four writable outputs are distinct.
+    let ok = unsafe { GetProcessTimes(handle.as_raw_handle(), &mut start, &mut exit, &mut kernel, &mut user) };
+    (ok != 0).then(|| (u64::from(start.dwHighDateTime) << 32) | u64::from(start.dwLowDateTime))
+}
+
 /// Resolve a PID through a process handle when ToolHelp missed it.
 ///
 /// Uses `PROCESS_QUERY_LIMITED_INFORMATION`, which the elevated context that TUN
 /// setup already requires can normally open for other processes. Protected
 /// processes may still reject it, which is why ToolHelp is the primary source.
 fn process_path_from_handle(pid: u32) -> Option<String> {
-    // Heap buffer large enough for the Windows extended path limit so we never
-    // fail a real path with ERROR_INSUFFICIENT_BUFFER.
+    let handle = open_process(pid)?;
+    // Windows extended paths can exceed MAX_PATH.
     let mut buf = vec![0u16; 32_768];
     let mut size = buf.len() as u32;
-
-    // SAFETY: `handle` is checked for null before use and always closed; the
-    // buffer/size pair passed to QueryFullProcessImageNameW is valid for `size`
-    // u16s and the function writes at most `size` code units, updating `size`.
-    let name = unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle.is_null() {
-            return None;
-        }
-        let ok = QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut size);
-        CloseHandle(handle);
-        if ok == 0 || size == 0 {
-            return None;
-        }
-        String::from_utf16_lossy(&buf[..size as usize])
-    };
-
-    Some(name)
+    // SAFETY: the handle and the buffer of size UTF-16 units stay valid for the call.
+    let ok = unsafe { QueryFullProcessImageNameW(handle.as_raw_handle(), PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut size) };
+    if ok == 0 || size == 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(buf.get(..size as usize)?))
 }

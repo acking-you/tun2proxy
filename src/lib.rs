@@ -174,6 +174,7 @@ struct SessionCounts {
     total: AtomicUsize,
     tcp: AtomicUsize,
     udp: AtomicUsize,
+    rejected_udp: AtomicUsize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,6 +185,20 @@ struct SessionCountSnapshot {
 }
 
 impl SessionCounts {
+    /// Admission runs on one task. Leave an eighth of the slots available for
+    /// TCP and DNS when short-lived UDP sources churn faster than expiry.
+    /// Count UDP, not the total, so a busy TCP workload can still start UDP.
+    fn reserve_for_tcp_and_dns(&self, destination_port: u16, max_sessions: usize) -> bool {
+        let reserve = max_sessions / 8;
+        if reserve == 0 || destination_port == DNS_PORT || self.udp.load(Relaxed) < max_sessions - reserve {
+            return false;
+        }
+        if self.rejected_udp.fetch_add(1, Relaxed) == 0 {
+            log::warn!("TUN UDP limit reached; reserving {reserve}/{max_sessions} slots for TCP and DNS");
+        }
+        true
+    }
+
     fn try_acquire(self: &Arc<Self>, protocol: IpProtocol, max_sessions: usize) -> Option<SessionPermit> {
         self.total
             .try_update(Relaxed, Relaxed, |count| (count < max_sessions).then_some(count + 1))
@@ -814,6 +829,8 @@ where
         let (updates, current) = tokio::sync::watch::channel(Arc::clone(initial));
         let manual = args.bind_interface.clone();
         let tun = args.tun.clone();
+        #[cfg(windows)]
+        let upstream_bypass = args.upstream_bypass.clone();
         managed_tasks.spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(2)).await;
@@ -823,6 +840,10 @@ where
                     Ok(Ok(next)) => {
                         if **updates.borrow() != next {
                             log::info!("Physical egress changed; new direct sessions will use {next}");
+                            #[cfg(windows)]
+                            if let Some(controller) = &upstream_bypass {
+                                controller.publish_egress(&next);
+                            }
                             updates.send_replace(Arc::new(next));
                         }
                     }
@@ -949,11 +970,12 @@ where
                     _ = ticker.tick() => {
                         let snapshot = session_counts.snapshot();
                         log::info!(
-                            "TUN sessions: total={}/{}, TCP={}, UDP={}",
+                            "TUN sessions: total={}/{}, TCP={}, UDP={}, non-DNS UDP rejected for reserve={}",
                             snapshot.total,
                             max_sessions,
                             snapshot.tcp,
-                            snapshot.udp
+                            snapshot.udp,
+                            session_counts.rejected_udp.swap(0, Relaxed)
                         );
                     }
                 }
@@ -1198,6 +1220,9 @@ where
                 });
             }
             IpStackStream::Udp(udp) => {
+                if !args.exit_on_fatal_error && session_counts.reserve_for_tcp_and_dns(udp.peer_addr().port(), max_sessions) {
+                    continue;
+                }
                 #[cfg(windows)]
                 let udp_bypass = udp_bypass.clone();
                 let Some(session_permit) = session_counts.try_acquire(IpProtocol::Udp, max_sessions) else {
@@ -2431,6 +2456,24 @@ mod virtual_dns_transport_tests {
 
         drop((tcp, replacement));
         assert_eq!(counts.snapshot(), SessionCountSnapshot { total: 0, tcp: 0, udp: 0 });
+    }
+
+    #[test]
+    fn udp_burst_leaves_room_for_dns_and_tcp_until_permits_expire() {
+        let counts = Arc::new(SessionCounts::default());
+        let mut burst = Vec::new();
+        for _ in 0..14 {
+            assert!(!counts.reserve_for_tcp_and_dns(443, 16));
+            burst.push(counts.try_acquire(IpProtocol::Udp, 16).unwrap());
+        }
+        assert!(counts.reserve_for_tcp_and_dns(443, 16));
+        assert!(!counts.reserve_for_tcp_and_dns(DNS_PORT, 16));
+        let dns = counts.try_acquire(IpProtocol::Udp, 16).unwrap();
+        let _tcp = counts.try_acquire(IpProtocol::Tcp, 16).unwrap();
+        assert!(counts.try_acquire(IpProtocol::Tcp, 16).is_none());
+        drop(dns);
+        burst.pop();
+        assert!(!counts.reserve_for_tcp_and_dns(443, 16));
     }
 
     #[test]
