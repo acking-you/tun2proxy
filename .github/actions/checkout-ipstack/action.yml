@@ -6,4 +6,4 @@ runs:
     - shell: bash
       run: |
         git clone --no-checkout https://github.com/acking-you/ipstack.git ../ipstack
-        git -C ../ipstack checkout 418ed41ed9358b5f4030c5fea1a5edc4b492ab54
+        git -C ../ipstack checkout e4ef686d8bba0ee2cc03489e3153cd64109cc687

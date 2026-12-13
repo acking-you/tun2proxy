@@ -61,6 +61,7 @@ enum NetworkCommand {
 pub struct WindowsRouteBypass {
     sender: Arc<Mutex<Option<mpsc::Sender<NetworkCommand>>>>,
     operation: Arc<tokio::sync::Mutex<()>>,
+    physical_egress: Option<tokio::sync::watch::Sender<Option<(u32, u32)>>>,
 }
 
 /// A prepared route update. Dropping it rolls back only routes created by this
@@ -93,6 +94,19 @@ impl Drop for WindowsPreparedBypass {
 }
 
 impl WindowsRouteBypass {
+    /// Notify the embedder of physical (IPv4, IPv6) indices before installing
+    /// capture routes and on network changes, for binding its carrier sockets.
+    pub fn with_physical_egress(mut self, sender: tokio::sync::watch::Sender<Option<(u32, u32)>>) -> Self {
+        self.physical_egress = Some(sender);
+        self
+    }
+
+    pub(crate) fn publish_egress(&self, iface: &crate::direct::BindInterface) {
+        if let Some(egress) = &self.physical_egress {
+            egress.send_replace(Some((iface.ipv4_index, iface.ipv6_index)));
+        }
+    }
+
     fn attach(&self, sender: mpsc::Sender<NetworkCommand>) {
         *self.sender.lock().unwrap_or_else(|error| error.into_inner()) = Some(sender);
     }
