@@ -11,9 +11,9 @@ use std::{
     collections::{HashMap, HashSet},
     fmt, io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Mutex, Weak, mpsc},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use tproxy_config::{IpCidr, TproxyArgs};
@@ -42,10 +42,19 @@ const CAPTURE_ROUTE_METRIC: u32 = 6;
 const BYPASS_ROUTE_METRIC: u32 = 1;
 const FORWARDING_RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
 const BYPASS_UPDATE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_ENDPOINT_ROUTES: usize = 256;
+// Commit, rollback and shutdown must be deliverable even during a probe burst.
+// A cancelled request retains its slot until the monitor dequeues it.
+static ENDPOINT_REQUESTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(128);
 
 #[derive(Debug)]
 enum NetworkCommand {
     Stop,
+    LeaseEndpoint {
+        address: IpAddr,
+        reply: tokio::sync::oneshot::Sender<io::Result<Arc<()>>>,
+        _slot: tokio::sync::SemaphorePermit<'static>,
+    },
     PrepareBypasses {
         addresses: Vec<IpAddr>,
         reply: tokio::sync::oneshot::Sender<io::Result<()>>,
@@ -111,6 +120,33 @@ impl WindowsRouteBypass {
         *self.sender.lock().unwrap_or_else(|error| error.into_inner()) = Some(sender);
     }
 
+    fn monitor(&self) -> io::Result<mpsc::Sender<NetworkCommand>> {
+        self.sender
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "TUN route controller is not ready"))
+    }
+
+    /// Request a host route for one physical carrier. Keep the returned token
+    /// alive through the connection, including a shared QUIC connection's idle
+    /// period. Dropping the receiver also cancels an unanswered request.
+    ///
+    /// Independent of the switch mutex: the switch's own QUIC handshake can
+    /// request the very row the pending transaction has just installed.
+    pub fn request_endpoint_route(&self, address: IpAddr, reply: tokio::sync::oneshot::Sender<io::Result<Arc<()>>>) -> io::Result<()> {
+        let slot = ENDPOINT_REQUESTS
+            .try_acquire()
+            .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "TUN endpoint route queue full"))?;
+        self.monitor()?
+            .send(NetworkCommand::LeaseEndpoint {
+                address,
+                reply,
+                _slot: slot,
+            })
+            .map_err(|_| io::Error::new(io::ErrorKind::NotConnected, "TUN route controller has stopped"))
+    }
+
     /// Wait for confirmed installation before publishing a new upstream.
     /// Timeout never authorizes the caller to change its endpoint. An OS call
     /// already in progress may finish later; its route is still tracked for
@@ -125,12 +161,7 @@ impl WindowsRouteBypass {
         let operation = tokio::time::timeout(BYPASS_UPDATE_TIMEOUT, self.operation.clone().lock_owned())
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "another TUN bypass preparation is still pending"))?;
-        let sender = self
-            .sender
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "TUN route controller is not ready"))?;
+        let sender = self.monitor()?;
         let prepared = WindowsPreparedBypass {
             sender: sender.clone(),
             _operation: operation,
@@ -332,6 +363,9 @@ struct InstallRecord {
     // Required bypasses survive borrowing a preexisting row. Only owned_routes
     // grants permission to delete a row during recovery or teardown.
     desired_bypasses: Vec<RouteSpec>,
+    // Only transient host routes have a weak token. Permanent upstreams and
+    // user bypasses have no entry, even when borrowed by an active carrier.
+    endpoint_leases: HashMap<IpAddr, Weak<()>>,
     interface_snapshots: Arc<Mutex<Vec<InterfaceSnapshot>>>,
     removed: bool,
 }
@@ -355,10 +389,31 @@ impl InterfaceMonitor {
             .name("tun2proxy-windows-interface-monitor".into())
             .spawn(move || {
                 let mut pending = None;
-                let mut rollback_routes = Vec::new();
+                let mut rollback_routes = Vec::<RouteSpec>::new();
+                let mut next_refresh = Instant::now() + FORWARDING_RECONCILE_INTERVAL;
                 loop {
-                    match receiver.recv_timeout(FORWARDING_RECONCILE_INTERVAL) {
+                    // A continuous stream of dials must not starve cleanup.
+                    let remaining = next_refresh.saturating_duration_since(Instant::now());
+                    let command = if remaining.is_zero() {
+                        Err(mpsc::RecvTimeoutError::Timeout)
+                    } else {
+                        receiver.recv_timeout(remaining)
+                    };
+                    match command {
                         Ok(NetworkCommand::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Ok(NetworkCommand::LeaseEndpoint { address, reply, .. }) => {
+                            if reply.is_closed() {
+                                continue;
+                            }
+                            let mut operations = IpHelperOperations;
+                            let mut record = record.lock().unwrap_or_else(|error| error.into_inner());
+                            let result = if rollback_routes.iter().any(|route| route.is_host(address)) {
+                                Err(io::Error::new(io::ErrorKind::WouldBlock, "endpoint route cleanup still pending"))
+                            } else {
+                                lease_endpoint(&mut operations, &mut record, address)
+                            };
+                            let _ = reply.send(result);
+                        }
                         Ok(NetworkCommand::PrepareBypasses { addresses, reply }) => {
                             // Expired requests queued behind an OS operation must
                             // not start another network mutation.
@@ -395,6 +450,7 @@ impl InterfaceMonitor {
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             let mut operations = IpHelperOperations;
                             let mut record = record.lock().unwrap_or_else(|error| error.into_inner());
+                            expire_endpoints(&mut record, pending.as_ref(), &mut rollback_routes);
                             if let Err(error) = reconcile_interface_settings(&mut operations, &tun_target, &record.interface_snapshots) {
                                 log::warn!("Could not reconcile Windows TUN/WSL forwarding settings; retrying: {error}");
                             }
@@ -406,6 +462,7 @@ impl InterfaceMonitor {
                             {
                                 log::debug!("Could not refresh physical bypass routes; retrying: {error}");
                             }
+                            next_refresh = Instant::now() + FORWARDING_RECONCILE_INTERVAL;
                         }
                     }
                 }
@@ -617,6 +674,7 @@ fn install_transaction<O: NetworkOperations>(operations: &mut O, args: &TproxyAr
         dns_changed: false,
         owned_routes: Vec::with_capacity(planned.len()),
         desired_bypasses: planned.iter().filter(|route| route.interface_luid != tun_luid).cloned().collect(),
+        endpoint_leases: HashMap::new(),
         interface_snapshots: Arc::new(Mutex::new(Vec::new())),
         removed: false,
     };
@@ -962,8 +1020,73 @@ fn add_upstream_bypasses<O: NetworkOperations>(
     Ok(())
 }
 
+impl RouteSpec {
+    fn is_host(&self, address: IpAddr) -> bool {
+        self.destination == address && self.prefix_len == if address.is_ipv4() { 32 } else { 128 }
+    }
+}
+
+fn lease_endpoint<O: NetworkOperations>(operations: &mut O, record: &mut InstallRecord, address: IpAddr) -> io::Result<Arc<()>> {
+    let ip = address.to_canonical();
+    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || ip == Ipv4Addr::BROADCAST {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected a unicast proxy endpoint"));
+    }
+    if record.removed {
+        return Err(io::Error::new(io::ErrorKind::NotConnected, "TUN has stopped"));
+    }
+    let token = record.endpoint_leases.get(&address).and_then(Weak::upgrade);
+    let interface = if let Some(route) = record.desired_bypasses.iter().find(|route| route.is_host(address)) {
+        route.interface_luid
+    } else {
+        if record.endpoint_leases.len() >= MAX_ENDPOINT_ROUTES {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "too many concurrent TUN endpoint routes"));
+        }
+        // Exactly one address, never the entire catalogue or DNS answer set.
+        let mut update = PreparedBypasses::default();
+        add_upstream_bypasses(operations, record, &[address], &mut update)?;
+        let route = update
+            .desired
+            .pop()
+            .ok_or_else(|| io::Error::other("missing physical endpoint route"))?;
+        let interface = route.interface_luid;
+        record.desired_bypasses.push(route);
+        record.endpoint_leases.insert(address, Weak::new());
+        interface
+    };
+    // A more preferred conflicting route can win even after a successful
+    // CreateIpForwardEntry2. Never authorize an unbound connect in that case.
+    let (selected, _) = operations.best_route(address)?;
+    if selected == record.tun_luid || selected != interface {
+        return Err(io::Error::new(
+            io::ErrorKind::NetworkUnreachable,
+            "physical endpoint route did not win",
+        ));
+    }
+    Ok(token.unwrap_or_else(|| {
+        let token = Arc::new(());
+        if let Some(weak) = record.endpoint_leases.get_mut(&address) {
+            *weak = Arc::downgrade(&token);
+        }
+        token
+    }))
+}
+
+fn expire_endpoints(record: &mut InstallRecord, pending: Option<&PreparedBypasses>, rollback: &mut Vec<RouteSpec>) {
+    record.endpoint_leases.retain(|&address, lease| {
+        if lease.strong_count() != 0 || pending.is_some_and(|update| update.desired.iter().any(|route| route.is_host(address))) {
+            return true;
+        }
+        record.desired_bypasses.retain(|route| !route.is_host(address));
+        // Refresh may have left a previous gateway's row pending removal.
+        // Delete only owned host rows, never a borrowed or a capture route.
+        rollback.extend(record.owned_routes.iter().filter(|route| route.is_host(address)).cloned());
+        false
+    });
+}
+
 fn commit_upstream_bypasses(record: &mut InstallRecord, update: PreparedBypasses) {
     for route in update.desired {
+        record.endpoint_leases.remove(&route.destination);
         if let Some(desired) = record
             .desired_bypasses
             .iter_mut()
@@ -977,6 +1100,9 @@ fn commit_upstream_bypasses(record: &mut InstallRecord, update: PreparedBypasses
 }
 
 fn rollback_upstream_bypasses<O: NetworkOperations>(operations: &mut O, record: &mut InstallRecord, routes: &mut Vec<RouteSpec>) {
+    // A parallel dial may have borrowed a switch's provisional row. In that
+    // case its lease owns retirement, even if the switch was cancelled.
+    routes.retain(|route| !record.desired_bypasses.contains(route));
     routes.retain(|route| match operations.delete_route(route) {
         Ok(()) => {
             record.owned_routes.retain(|owned| owned != route);
@@ -1466,6 +1592,82 @@ mod tests {
             interface_luid: luid,
             metric: 10,
         }
+    }
+
+    #[test]
+    fn endpoint_routes_follow_live_carriers_and_only_release_owned_rows() {
+        let mut operations = MockOperations::default();
+        let mut record = install_transaction(&mut operations, &test_args()).unwrap();
+        let before = record.owned_routes.clone();
+        let desired = record.desired_bypasses.clone();
+        operations.routes = vec![
+            (default_route(record.tun_luid, "10.0.0.1"), 1),
+            (default_route(0x77, "192.0.2.1"), 25),
+        ];
+        operations.events.clear();
+        let ip = "198.51.100.7".parse().unwrap();
+        let first = lease_endpoint(&mut operations, &mut record, ip).unwrap();
+        let sibling = lease_endpoint(&mut operations, &mut record, ip).unwrap();
+        assert!(Arc::ptr_eq(&first, &sibling));
+        drop(first);
+        let mut rollback = Vec::new();
+        expire_endpoints(&mut record, None, &mut rollback);
+        assert!(rollback.is_empty());
+        assert_eq!(record.owned_routes.len(), before.len() + 1);
+        drop(sibling);
+        expire_endpoints(&mut record, None, &mut rollback);
+        operations.delete_failures_remaining = 1;
+        rollback_upstream_bypasses(&mut operations, &mut record, &mut rollback);
+        assert_eq!(rollback.len(), 1);
+        rollback_upstream_bypasses(&mut operations, &mut record, &mut rollback);
+        assert_eq!(record.owned_routes, before);
+        assert_eq!(record.desired_bypasses, desired);
+
+        operations.add_results.push_back(Ok(AddOutcome::Preexisting));
+        let borrowed = lease_endpoint(&mut operations, &mut record, ip).unwrap();
+        drop(borrowed);
+        expire_endpoints(&mut record, None, &mut rollback);
+        assert!(rollback.is_empty());
+        assert_eq!(record.desired_bypasses, desired);
+
+        operations.best_route_luid = Some(record.tun_luid);
+        assert_eq!(
+            lease_endpoint(&mut operations, &mut record, ip).unwrap_err().kind(),
+            io::ErrorKind::NetworkUnreachable
+        );
+        expire_endpoints(&mut record, None, &mut rollback);
+        rollback_upstream_bypasses(&mut operations, &mut record, &mut rollback);
+        assert_eq!(record.owned_routes, before);
+        assert_eq!(record.desired_bypasses, desired);
+    }
+
+    #[test]
+    fn a_switch_and_a_probe_sharing_an_endpoint_cannot_retire_each_others_route() {
+        let mut operations = MockOperations::default();
+        let mut record = install_transaction(&mut operations, &test_args()).unwrap();
+        operations.routes = vec![(default_route(0x77, "192.0.2.1"), 25)];
+        let ip = "198.51.100.7".parse().unwrap();
+        let mut update = PreparedBypasses::default();
+        add_upstream_bypasses(&mut operations, &mut record, &[ip], &mut update).unwrap();
+        operations.add_results.push_back(Ok(AddOutcome::Preexisting));
+        let lease = lease_endpoint(&mut operations, &mut record, ip).unwrap();
+        rollback_upstream_bypasses(&mut operations, &mut record, &mut update.added);
+        assert!(update.added.is_empty());
+        assert!(record.owned_routes.iter().any(|row| row.is_host(ip)));
+
+        let mut next = PreparedBypasses::default();
+        operations.add_results.push_back(Ok(AddOutcome::Preexisting));
+        add_upstream_bypasses(&mut operations, &mut record, &[ip], &mut next).unwrap();
+        drop(lease);
+        let mut rollback = Vec::new();
+        expire_endpoints(&mut record, Some(&next), &mut rollback);
+        assert!(rollback.is_empty());
+        commit_upstream_bypasses(&mut record, next);
+        expire_endpoints(&mut record, None, &mut rollback);
+        assert!(rollback.is_empty());
+        assert!(record.endpoint_leases.is_empty());
+        assert!(record.desired_bypasses.iter().any(|row| row.is_host(ip)));
+        assert!(record.owned_routes.iter().any(|row| row.is_host(ip)));
     }
 
     #[test]

@@ -235,6 +235,14 @@ a global `--setup` tunnel creates a routing loop: the proxy's own outbound traff
 by the TUN's catch-all route and fed straight back into the proxy, forever. `--bypass <IP/CIDR>` only helps when
 the real destinations are known and fixed; it cannot cover the proxy's dynamic, arbitrary upstream connections.
 
+On Windows an embedded proxy can call `WindowsRouteBypass::request_endpoint_route`
+for a specific server when socket binding cannot keep its carrier off the TUN.
+The route monitor confirms the selected interface before returning a token.
+Keep it alive through the connection. A Windows host route affects **all**
+programs connecting to that address, across ports. The monitor retires temporary
+rows after the last token drops and never deletes borrowed routes. A committed
+upstream switch retains its rows until TUN shutdown.
+
 `--bypass-process` solves this the way clash/mihomo's `PROCESS-NAME` rule does. For every new session arriving from
 the TUN, tun2proxy looks up the local process that owns the originating socket and, if its executable name matches,
 relays that session **directly to its destination** instead of forwarding it to the proxy — breaking the loop:
